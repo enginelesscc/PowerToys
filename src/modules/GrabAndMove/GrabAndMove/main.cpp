@@ -145,6 +145,7 @@ static HANDLE g_hExitEvent = nullptr;
 static std::thread g_settingsThread;
 static bool g_running = true;
 static HWINEVENTHOOK g_hWinEventHook = nullptr;
+static ULONGLONG g_CurrentThrottleTarget = THROTTLE_INTERVAL_MS;
 
 static void StopDragging();
 static void StopResizing();
@@ -160,6 +161,44 @@ static void EndInteraction(bool endDrag, bool endResize)
     {
         StopResizing();
     }
+}
+
+static void UpdateRefreshRateFromHwnd(HWND hwnd)
+{
+    g_CurrentThrottleTarget = THROTTLE_INTERVAL_MS;
+    HMONITOR hmon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+
+    MONITORINFOEX mi = {};
+    mi.cbSize = sizeof(mi);
+    if (!GetMonitorInfo(hmon, &mi))
+        return;
+
+    DEVMODE dm = {};
+    dm.dmSize = sizeof(dm);
+
+    if (!EnumDisplaySettings(mi.szDevice, ENUM_CURRENT_SETTINGS, &dm))
+        return;
+
+    if (dm.dmDisplayFrequency == 0 || dm.dmDisplayFrequency == 1)
+        return;
+
+    g_CurrentThrottleTarget = min(THROTTLE_INTERVAL_MS, 1000 / dm.dmDisplayFrequency) - 1;
+}
+
+static bool IsFullWindowDragEnabled()
+{
+    BOOL enabled = FALSE;
+
+    if (SystemParametersInfo(
+            SPI_GETDRAGFULLWINDOWS,
+            0,
+            &enabled,
+            0))
+    {
+        return enabled != FALSE;
+    }
+
+    return true;
 }
 
 // ---------------------------------------------------------------------------
@@ -1051,6 +1090,9 @@ static LRESULT CALLBACK MouseProc(int nCode, WPARAM wParam, LPARAM lParam)
 
                 // Swallow the click so the target window doesn't get it
                 TraceShortcutUse(true, GrabAndMoveShortcutAction::Move, L"started");
+
+                UpdateRefreshRateFromHwnd(hwnd);
+
                 return 1;
             }
         }
@@ -1059,7 +1101,7 @@ static LRESULT CALLBACK MouseProc(int nCode, WPARAM wParam, LPARAM lParam)
         if (wParam == WM_MOUSEMOVE && g_dragging && g_dragTarget)
         {
             ULONGLONG now = QpcMs();
-            if (now - g_lastMoveTick >= THROTTLE_INTERVAL_MS)
+            if (now - g_lastMoveTick >= g_CurrentThrottleTarget)
             {
                 g_lastMoveTick = now;
                 HandleDragMove(ms->pt);
@@ -1117,6 +1159,9 @@ static LRESULT CALLBACK MouseProc(int nCode, WPARAM wParam, LPARAM lParam)
                 ShowOverlay(g_resizeWndRect, CursorForHandle(g_currentHandle));
 
                 TraceShortcutUse(true, GrabAndMoveShortcutAction::Resize, L"started");
+
+                UpdateRefreshRateFromHwnd(hwnd);
+
                 return 1; // swallow the right button press
             }
         }
@@ -1125,7 +1170,7 @@ static LRESULT CALLBACK MouseProc(int nCode, WPARAM wParam, LPARAM lParam)
         if (wParam == WM_MOUSEMOVE && g_resizing && g_resizeTarget)
         {
             ULONGLONG now = QpcMs();
-            if (now - g_lastMoveTick >= THROTTLE_INTERVAL_MS)
+            if (now - g_lastMoveTick >= g_CurrentThrottleTarget)
             {
                 g_lastMoveTick = now;
                 HandleDragResize(ms->pt);
@@ -1195,8 +1240,9 @@ static void HandleDragMove(POINT pt)
 
     // Move target + overlay (separate SetWindowPos – DeferWindowPos doesn't
     // work reliably for cross-process target windows)
-    SetWindowPos(g_dragTarget, nullptr, newX, newY, 0, 0,
-                 SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS);
+    if (IsFullWindowDragEnabled())
+        SetWindowPos(g_dragTarget, nullptr, newX, newY, 0, 0,
+                     SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS);
     RepositionOverlay(newX, newY, w, h);
 }
 
@@ -1286,8 +1332,9 @@ static void HandleDragResize(POINT pt)
 
     // Move target + overlay (separate SetWindowPos – DeferWindowPos doesn't
     // work reliably for cross-process target windows)
-    SetWindowPos(g_resizeTarget, nullptr, nr.left, nr.top, w, h,
-                 SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS);
+    if (IsFullWindowDragEnabled())
+        SetWindowPos(g_resizeTarget, nullptr, nr.left, nr.top, w, h,
+                     SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS);
     RepositionOverlay(nr.left, nr.top, w, h);
 }
 static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
