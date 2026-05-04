@@ -9,6 +9,7 @@
 #include <common/utils/game_mode.h>
 
 #include "resource.h"
+#include <dwmapi.h>
 
 TRACELOGGING_DEFINE_PROVIDER(
     g_hProvider,
@@ -265,6 +266,40 @@ enum class GrabAndMoveShortcutAction
     Move,
     Resize,
 };
+
+#include <functional>
+#include <queue>
+
+static std::mutex m_Mtx;
+static std::function<void()> m_Commands[2];
+
+static void ResizeLoop()
+{
+    while (true)
+    {
+        Sleep(1);
+
+        if (!g_resizing && !g_dragging)
+            continue;
+
+        ULONGLONG now = QpcMs();
+        if (now - g_lastMoveTick >= g_CurrentThrottleTarget)
+        {
+            g_lastMoveTick = now;
+
+            std::function<void()> commands[2];
+            std::unique_lock lg(m_Mtx);
+            std::swap(m_Commands, commands);
+            lg.unlock();
+
+            for (size_t i = 0; i < 2; i++)
+                if (commands[i])
+                    commands[i]();
+
+            DwmFlush();
+        }
+    }
+}
 
 static void TraceShortcutUse(bool successful, GrabAndMoveShortcutAction action, const wchar_t* reason) noexcept
 {
@@ -534,6 +569,8 @@ static void RepositionOverlay(int x, int y, int w, int h)
         RenderOverlayContent(g_hOverlay, w, h);
     }
 }
+
+#pragma comment(lib, "dwmapi.lib")
 
 static void HideOverlay()
 {
@@ -1100,18 +1137,21 @@ static LRESULT CALLBACK MouseProc(int nCode, WPARAM wParam, LPARAM lParam)
         // ----- Mouse Move while dragging -----
         if (wParam == WM_MOUSEMOVE && g_dragging && g_dragTarget)
         {
-            ULONGLONG now = QpcMs();
-            if (now - g_lastMoveTick >= g_CurrentThrottleTarget)
-            {
-                g_lastMoveTick = now;
+            //ULONGLONG now = QpcMs();
+            //if (now - g_lastMoveTick >= g_CurrentThrottleTarget)
+            //{
+            //    g_lastMoveTick = now;
                 HandleDragMove(ms->pt);
-            }
+            //}
             return 0;
         }
 
         // ----- Left Button Up: end drag -----
         if (wParam == WM_LBUTTONUP && g_dragging)
         {
+            std::unique_lock ul(m_Mtx);
+            m_Commands[1] = {};
+            ul.unlock();
             // Flush final position (may have been throttled)
             POINT pt = ms->pt;
             int dx = pt.x - g_dragStart.x;
@@ -1122,6 +1162,7 @@ static LRESULT CALLBACK MouseProc(int nCode, WPARAM wParam, LPARAM lParam)
             int h = g_dragWndRect.bottom - g_dragWndRect.top;
             SetWindowPos(g_dragTarget, nullptr, newX, newY, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS);
             EndInteraction(true, false);
+            DwmFlush();
             return 1; // swallow the release
         }
 
@@ -1169,24 +1210,28 @@ static LRESULT CALLBACK MouseProc(int nCode, WPARAM wParam, LPARAM lParam)
         // ----- Mouse Move while resizing -----
         if (wParam == WM_MOUSEMOVE && g_resizing && g_resizeTarget)
         {
-            ULONGLONG now = QpcMs();
-            if (now - g_lastMoveTick >= g_CurrentThrottleTarget)
-            {
-                g_lastMoveTick = now;
+            //ULONGLONG now = QpcMs();
+            //if (now - g_lastMoveTick >= g_CurrentThrottleTarget)
+            //{
+            //    g_lastMoveTick = now;
                 HandleDragResize(ms->pt);
-            }
+            //}
             return 0;
         }
 
         // ----- Right Button Up: end resize -----
         if (wParam == WM_RBUTTONUP && g_resizing)
         {
+            std::unique_lock ul(m_Mtx);
+            m_Commands[0] = {};
+            ul.unlock();
             // Flush final size (may have been throttled)
             RECT nr = g_resizeWndRect;
             int w = nr.right - nr.left;
             int h = nr.bottom - nr.top;
             SetWindowPos(g_resizeTarget, nullptr, nr.left, nr.top, w, h, SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS);
             EndInteraction(false, true);
+            DwmFlush();
             return 1; // swallow the right button release
         }
     }
@@ -1224,7 +1269,7 @@ static void HandleDragMove(POINT pt)
             int newX = g_dragStart.x - static_cast<int>(restoredW * ratio);
             int newY = g_dragStart.y - (GetSystemMetrics(SM_CYFRAME) + GetSystemMetrics(SM_CYCAPTION) / 2);
             SetWindowPos(g_dragTarget, nullptr, newX, newY, 0, 0,
-                         SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS);
+                         SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
 
             g_dragStart = pt;
             g_dragWndRect = {newX, newY, newX + restoredW, newY + restoredH};
@@ -1241,8 +1286,13 @@ static void HandleDragMove(POINT pt)
     // Move target + overlay (separate SetWindowPos – DeferWindowPos doesn't
     // work reliably for cross-process target windows)
     if (IsFullWindowDragEnabled())
-        SetWindowPos(g_dragTarget, nullptr, newX, newY, 0, 0,
-                     SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS);
+    {
+        if (m_Mtx.try_lock())
+        {
+            m_Commands[1] = [=] { SetWindowPos(g_dragTarget, nullptr, newX, newY, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE); };
+            m_Mtx.unlock();
+        }
+    }
     RepositionOverlay(newX, newY, w, h);
 }
 
@@ -1273,7 +1323,7 @@ static void HandleDragResize(POINT pt)
             int newLeft = pt.x - static_cast<int>(ratioL * newW);
             int newTop = pt.y - static_cast<int>(ratioT * newH);
             SetWindowPos(g_resizeTarget, nullptr, newLeft, newTop, newW, newH,
-                         SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS);
+                         SWP_NOZORDER | SWP_NOACTIVATE);
             g_resizeWndRect = {newLeft, newTop, newLeft + newW, newTop + newH};
 
             g_resizeLast = pt;
@@ -1333,8 +1383,14 @@ static void HandleDragResize(POINT pt)
     // Move target + overlay (separate SetWindowPos – DeferWindowPos doesn't
     // work reliably for cross-process target windows)
     if (IsFullWindowDragEnabled())
-        SetWindowPos(g_resizeTarget, nullptr, nr.left, nr.top, w, h,
-                     SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS);
+    {
+        if (m_Mtx.try_lock())
+        {
+            m_Commands[0] = [=] { SetWindowPos(g_resizeTarget, nullptr, nr.left, nr.top, w, h, SWP_NOZORDER | SWP_NOACTIVATE); };
+            m_Mtx.unlock();
+        }
+    }
+
     RepositionOverlay(nr.left, nr.top, w, h);
 }
 static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
@@ -1417,6 +1473,8 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, LPWSTR lpCmdLine, int)
     {
         g_settingsThread = std::thread(SettingsWatcherThread, mainThreadId);
     }
+
+    std::thread(ResizeLoop).detach();
 
     // Ensure common controls are initialised (for Shell_NotifyIcon)
     INITCOMMONCONTROLSEX commonControls = { sizeof(commonControls), ICC_STANDARD_CLASSES };
