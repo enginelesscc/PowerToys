@@ -280,7 +280,10 @@ static void ResizeLoop()
         Sleep(1);
 
         if (!g_resizing && !g_dragging)
+        {
+            // TODO: Wait for condition? (To avoid spinning)
             continue;
+        }
 
         ULONGLONG now = QpcMs();
         if (now - g_lastMoveTick >= g_CurrentThrottleTarget)
